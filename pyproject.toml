@@ -1,0 +1,27 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "extera-easy"
+version = "1.0.0"
+description = "Sugar layer for exteraGram Python Plugin SDK"
+readme = "README.md"
+license = {text = "MIT"}
+authors = [
+    {name = "Pr0n1xGH"}
+]
+requires-python = ">=3.11"
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+
+[project.urls]
+Homepage = "https://github.com/Pr0n1xGH/extera_easy"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["extera_easy*"]
