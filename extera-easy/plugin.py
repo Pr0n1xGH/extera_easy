@@ -1,7 +1,6 @@
 import traceback
 import threading
 import random
-import functools
 from typing import Any, List, Callable, Optional
 
 from java.util import ArrayList
@@ -26,14 +25,192 @@ from .storage import StoredModel
 from .settings import SettingsDataclass, SF
 
 
+class CommandContext:
+    """
+    Контекст, передаваемый в методы с декоратором @command.
+    
+    Атрибуты:
+        account   — номер аккаунта
+        params    — оригинальные params от SDK (можно модифицировать)
+        text      — полный текст сообщения
+        args      — список аргументов после команды (разбитые по пробелу)
+        raw_args  — аргументы как есть (строка)
+        chat_id   — ID чата назначения
+    """
+    def __init__(self, account, params, text, args, raw_args):
+        self.account = account
+        self.params = params
+        self.text = text
+        self.args = args
+        self.raw_args = raw_args
+        self.chat_id = ChatUtils.dialog_id_from_peer(getattr(params, 'peer', None))
+
+
+class MessageContext:
+    """
+    Контекст, передаваемый в методы с декоратором @on_message.
+    
+    Атрибуты:
+        msg            — MessageObject
+        message_object — то же, что msg (alias)
+        message_owner  — msg.messageOwner
+        account        — номер аккаунта
+        chat_id        — ID чата
+    """
+    def __init__(self, msg, account):
+        self.msg = msg
+        self.message_object = msg
+        self.message_owner = getattr(msg, 'messageOwner', None)
+        self.account = account
+        self.chat_id = ChatUtils.dialog_id_from_peer(getattr(self.message_owner, 'peer_id', None))
+
+
 class EasyPlugin(BasePlugin):
+    # --- Инициализация ---
+    
     def __init__(self):
         super().__init__()
         self._workers: List[SequentialWorker] = []
         self._listeners: List[NotificationListener] = []
+        self._send_message_handlers: List[tuple] = []
+        self._command_handlers: List[tuple] = []
+        self._message_listeners: List[dict] = []
+        self._decorated_registered = False
+
+    def on_plugin_load(self):
+        if not self._decorated_registered:
+            self._register_decorated_handlers()
+            self._decorated_registered = True
+
+    # --- Регистрация декораторов ---
+    
+    def _register_decorated_handlers(self):
+        for attr_name in dir(self):
+            if attr_name.startswith('_'):
+                continue
+            method = getattr(self, attr_name, None)
+            if not callable(method):
+                continue
+            
+            cmd_info = getattr(method, '_extera_command', None)
+            if cmd_info:
+                self._register_command_handler(method, cmd_info)
+            
+            hook_info = getattr(method, '_extera_hook', None)
+            if hook_info:
+                self._register_decorated_hook(method, hook_info)
+
+        if self._command_handlers or self._send_message_handlers:
+            self.add_on_send_message_hook(priority=0)
+
+        for info in self._message_listeners:
+            self._setup_message_listener(info)
+
+    def _register_command_handler(self, method, info):
+        name = info['name']
+        priority = info['priority']
+        
+        def handler(account, params):
+            text = getattr(params, 'message', '') or ''
+            if not isinstance(text, str):
+                return None
+            stripped = text.strip()
+            if not stripped.startswith(name):
+                return None
+            
+            parts = stripped.split(' ', 1)
+            args_str = parts[1] if len(parts) > 1 else ''
+            args = [a.strip() for a in args_str.split() if a.strip()]
+            
+            ctx = CommandContext(account=account, params=params, text=text, args=args, raw_args=args_str)
+            
+            try:
+                result = method(ctx)
+                if isinstance(result, str):
+                    params.message = result
+                    return HookResult(strategy=HookStrategy.MODIFY, params=params)
+                elif isinstance(result, HookResult):
+                    return result
+                return HookResult()
+            except Exception:
+                log(f"[{self.__class__.__name__}] command '{name}' error: {traceback.format_exc()}")
+                return HookResult()
+        
+        self._command_handlers.append((priority, handler))
+
+    def _register_decorated_hook(self, method, info):
+        htype = info['type']
+        flt = info.get('filter')
+        
+        if htype == 'send_message':
+            priority = info['priority']
+            
+            def handler(account, params):
+                if flt and not flt(params):
+                    return None
+                try:
+                    result = method(account, params)
+                    if isinstance(result, str):
+                        params.message = result
+                        return HookResult(strategy=HookStrategy.MODIFY, params=params)
+                    elif isinstance(result, HookResult):
+                        return result
+                    return HookResult()
+                except Exception:
+                    log(f"[{self.__class__.__name__}] on_send_message error: {traceback.format_exc()}")
+                    return HookResult()
+            
+            self._send_message_handlers.append((priority, handler))
+        
+        elif htype == 'message':
+            self._message_listeners.append({
+                '_method': method,
+                '_filter': flt,
+            })
+
+    def _setup_message_listener(self, info):
+        method = info['_method']
+        flt = info['_filter']
+        
+        def callback(id, account, args):
+            messages = args[1]
+            for i in range(messages.size()):
+                msg = messages.get(i)
+                if flt and not flt(msg):
+                    continue
+                try:
+                    ctx = MessageContext(msg=msg, account=account)
+                    method(ctx)
+                except Exception:
+                    log(f"[{self.__class__.__name__}] on_message error: {traceback.format_exc()}")
+        
+        self.listen_notification(NotificationCenter.didReceiveNewMessages, callback)
+
+    # --- Диспетчер исходящих сообщений ---
+    
+    def on_send_message_hook(self, account, params):
+        all_handlers = self._command_handlers + self._send_message_handlers
+        all_handlers.sort(key=lambda x: x[0])
+        
+        for _, handler in all_handlers:
+            result = handler(account, params)
+            if result is None:
+                continue
+            if isinstance(result, str):
+                params.message = result
+                return HookResult(strategy=HookStrategy.MODIFY, params=params)
+            if isinstance(result, HookResult):
+                if result.strategy == HookStrategy.MODIFY_FINAL:
+                    return result
+                if result.strategy == HookStrategy.CANCEL:
+                    return result
+                if result.strategy == HookStrategy.MODIFY:
+                    params = result.params
+                    continue
+        return HookResult()
 
     # --- Отправка сообщений ---
-
+    
     def send_text(self, chat_id: int, text: str, reply_to: int = 0,
                   entities: Any = None, silent: bool = False) -> None:
         try:
@@ -52,7 +229,7 @@ class EasyPlugin(BasePlugin):
                 req.flags |= 8
             send_request(req, RequestCallback(lambda r, e: None))
         except Exception:
-            log(f"[{self.__class__.__name__}] send_text: {traceback.format_exc()}")
+            log(f"[{self.__class__.__name__}] send_text error: {traceback.format_exc()}")
 
     def send_media(self, chat_id: int, input_media: Any, caption: str = "",
                    reply_to: int = 0, entities: Any = None) -> None:
@@ -71,7 +248,7 @@ class EasyPlugin(BasePlugin):
                 req.flags |= 8
             send_request(req, RequestCallback(lambda r, e: None))
         except Exception:
-            log(f"[{self.__class__.__name__}] send_media: {traceback.format_exc()}")
+            log(f"[{self.__class__.__name__}] send_media error: {traceback.format_exc()}")
 
     def forward_message(self, msg_obj: Any, to_chat_id: int, drop_author: bool = True) -> None:
         try:
@@ -86,7 +263,7 @@ class EasyPlugin(BasePlugin):
             req.flags |= 8 if drop_author else 0
             send_request(req, RequestCallback(lambda r, e: None))
         except Exception:
-            log(f"[{self.__class__.__name__}] forward_message: {traceback.format_exc()}")
+            log(f"[{self.__class__.__name__}] forward_message error: {traceback.format_exc()}")
 
     def delete_message(self, chat_id: int, message_id: int) -> None:
         try:
@@ -99,10 +276,10 @@ class EasyPlugin(BasePlugin):
                 id_list, None, None, chat_id, 0, True, channel_id
             )
         except Exception:
-            log(f"[{self.__class__.__name__}] delete_message: {traceback.format_exc()}")
+            log(f"[{self.__class__.__name__}] delete_message error: {traceback.format_exc()}")
 
-    # --- UI ---
-
+    # --- UI-хелперы ---
+    
     def show_toast(self, message: str) -> None:
         act = self._get_activity()
         if act:
@@ -135,7 +312,7 @@ class EasyPlugin(BasePlugin):
         run_on_ui_thread(builder.show)
 
     # --- Меню ---
-
+    
     def add_chat_menu(self, text: str, on_click: Callable, icon: str = "msg_forward") -> None:
         self.add_menu_item(
             MenuItemData(
@@ -157,7 +334,7 @@ class EasyPlugin(BasePlugin):
         )
 
     # --- Нотификации ---
-
+    
     def listen_notification(self, notification_id: int, callback: Callable) -> NotificationListener:
         listener = NotificationListener(callback, notification_id)
         account = get_account_instance()
@@ -174,7 +351,7 @@ class EasyPlugin(BasePlugin):
             self._listeners.remove(listener)
 
     # --- Воркеры ---
-
+    
     def create_worker(self, delay: float = 0.0) -> SequentialWorker:
         worker = SequentialWorker(delay=delay)
         worker.start()
@@ -182,7 +359,7 @@ class EasyPlugin(BasePlugin):
         return worker
 
     # --- Типизированные настройки ---
-
+    
     @property
     def my_id(self) -> int:
         return get_user_config().getClientUserId()
@@ -208,7 +385,7 @@ class EasyPlugin(BasePlugin):
         self.set_setting(key, json.dumps(value))
 
     # --- Внутреннее ---
-
+    
     def _get_activity(self):
         f = get_last_fragment()
         return f.getParentActivity() if f else None
